@@ -94,7 +94,12 @@ def dataset_digest(train_ids, eval_ids, feature_names):
 
 def fingerprint(obj):
     return hashlib.sha256(
-        compact_json(obj).encode("utf-8")
+        json.dumps(
+            obj,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
     ).hexdigest()
 
 
