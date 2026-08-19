@@ -271,12 +271,6 @@ def validate_selection(data):
         if status not in ("SUCCEEDED", "FAILED"):
             codes.append("INVALID_INPUT")
 
-        # evalMetric is only relevant for SUCCEEDED trials.
-        if status == "SUCCEEDED":
-            metric = trial.get("evalMetric")
-
-            if not is_finite_number(metric):
-                codes.append("INVALID_INPUT")
 
     if codes:
         return None, sorted_codes(codes)
