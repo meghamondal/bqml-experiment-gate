@@ -7,12 +7,7 @@ import re
 from datetime import datetime, timezone
 from threading import Lock
 
-
 app = FastAPI()
-
-# -------------------------------------------------------------------
-# Stateful storage
-# -------------------------------------------------------------------
 
 RUNS = {}
 LOCK = Lock()
@@ -28,10 +23,6 @@ TIMESTAMP_RE = re.compile(
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
-
-# -------------------------------------------------------------------
-# Helpers
-# -------------------------------------------------------------------
 
 def is_safe_int(value):
     return (
@@ -50,27 +41,19 @@ def is_finite_number(value):
 
 
 def parse_timestamp(value):
-    """
-    Accept exactly:
-      YYYY-MM-DDTHH:mm:ss
-      YYYY-MM-DDTHH:mm:ss.s
-      YYYY-MM-DDTHH:mm:ss.ss
-      YYYY-MM-DDTHH:mm:ss.sss
-    followed by Z or ±HH:mm.
-    """
     if not isinstance(value, str):
         return None
 
-    if not TIMESTAMP_RE.fullmatch(value):
+    if TIMESTAMP_RE.fullmatch(value) is None:
         return None
 
     try:
-        normalized = value
+        text = value
 
-        if normalized.endswith("Z"):
-            normalized = normalized[:-1] + "+00:00"
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
 
-        dt = datetime.fromisoformat(normalized)
+        dt = datetime.fromisoformat(text)
 
         if dt.tzinfo is None:
             return None
@@ -85,26 +68,16 @@ def utf8_sort(values):
     return sorted(values, key=lambda x: x.encode("utf-8"))
 
 
-def unique_by_id(items, key):
-    seen = set()
-
-    for item in items:
-        value = item.get(key)
-
-        if value in seen:
-            return False
-
-        seen.add(value)
-
-    return True
+def sorted_codes(codes):
+    return sorted(set(codes), key=lambda x: x.encode("utf-8"))
 
 
-def compact_json_bytes(obj):
+def compact_json(obj):
     return json.dumps(
         obj,
         ensure_ascii=False,
         separators=(",", ":"),
-    ).encode("utf-8")
+    )
 
 
 def dataset_digest(train_ids, eval_ids, feature_names):
@@ -114,25 +87,22 @@ def dataset_digest(train_ids, eval_ids, feature_names):
         "featureNames": feature_names,
     }
 
-    return hashlib.sha256(compact_json_bytes(payload)).hexdigest()
-
-
-def sorted_codes(codes):
-    return sorted(set(codes), key=lambda x: x.encode("utf-8"))
-
-
-def json_fingerprint(obj):
     return hashlib.sha256(
-        compact_json_bytes(obj)
+        compact_json(payload).encode("utf-8")
     ).hexdigest()
 
 
-# -------------------------------------------------------------------
-# Selection validation
-# -------------------------------------------------------------------
+def fingerprint(obj):
+    return hashlib.sha256(
+        compact_json(obj).encode("utf-8")
+    ).hexdigest()
 
-def validate_selection_request(data):
-    codes = []
+
+# ============================================================
+# Selection validation
+# ============================================================
+
+def validate_selection(data):
 
     if not isinstance(data, dict):
         return None, ["INVALID_INPUT"]
@@ -140,11 +110,13 @@ def validate_selection_request(data):
     if data.get("phase") != "select":
         return None, ["INVALID_INPUT"]
 
+    codes = []
+
     run_id = data.get("runId")
 
     if (
         not isinstance(run_id, str)
-        or not run_id
+        or len(run_id) == 0
         or len(run_id) > 128
     ):
         codes.append("INVALID_INPUT")
@@ -155,13 +127,15 @@ def validate_selection_request(data):
         codes.append("INVALID_INPUT")
         forbidden = []
 
-    else:
-        if any(not isinstance(x, str) for x in forbidden):
-            codes.append("INVALID_INPUT")
+    elif any(not isinstance(x, str) for x in forbidden):
+        codes.append("INVALID_INPUT")
 
     num_trials_limit = data.get("numTrialsLimit")
 
-    if not is_safe_int(num_trials_limit) or num_trials_limit <= 0:
+    if (
+        not is_safe_int(num_trials_limit)
+        or num_trials_limit <= 0
+    ):
         codes.append("INVALID_INPUT")
 
     rows = data.get("rows")
@@ -176,86 +150,128 @@ def validate_selection_request(data):
         codes.append("INVALID_INPUT")
         trials = []
 
-    if len(trials) > num_trials_limit if isinstance(num_trials_limit, int) else False:
+    if (
+        isinstance(num_trials_limit, int)
+        and len(trials) > num_trials_limit
+    ):
         codes.append("TRIAL_LIMIT_EXCEEDED")
 
-    # Validate row IDs
-    if not unique_by_id(rows, "id"):
-        codes.append("INVALID_INPUT")
+    # --------------------------------------------------------
+    # Row IDs must be unique.
+    # --------------------------------------------------------
 
-    # Validate trial IDs
-    if not unique_by_id(trials, "trialId"):
-        codes.append("INVALID_INPUT")
+    seen_row_ids = set()
 
     for row in rows:
+
         if not isinstance(row, dict):
             codes.append("INVALID_INPUT")
             continue
 
         row_id = row.get("id")
-        entity = row.get("entity")
-        event_time = row.get("eventTime")
-        prediction_time = row.get("predictionTime")
+
+        if not isinstance(row_id, str):
+            codes.append("INVALID_INPUT")
+        else:
+            if row_id in seen_row_ids:
+                codes.append("INVALID_INPUT")
+            seen_row_ids.add(row_id)
+
+    # --------------------------------------------------------
+    # Validate every row.
+    # --------------------------------------------------------
+
+    for row in rows:
+
+        if not isinstance(row, dict):
+            continue
+
+        if not isinstance(row.get("id"), str):
+            continue
+
+        if not isinstance(row.get("entity"), str):
+            codes.append("INVALID_INPUT")
+
+        event_dt = parse_timestamp(row.get("eventTime"))
+
+        if event_dt is None:
+            codes.append("INVALID_INPUT")
+
+        prediction_dt = parse_timestamp(
+            row.get("predictionTime")
+        )
+
+        if prediction_dt is None:
+            codes.append("INVALID_INPUT")
+
         version = row.get("version")
-        split = row.get("split")
-        features = row.get("features")
-
-        if not isinstance(row_id, str) or not row_id:
-            codes.append("INVALID_INPUT")
-
-        if not isinstance(entity, str) or not entity:
-            codes.append("INVALID_INPUT")
-
-        if parse_timestamp(event_time) is None:
-            codes.append("INVALID_INPUT")
-
-        if parse_timestamp(prediction_time) is None:
-            codes.append("INVALID_INPUT")
 
         if not is_safe_int(version):
             codes.append("INVALID_INPUT")
 
-        if split not in ("TRAIN", "EVAL"):
+        if row.get("split") not in ("TRAIN", "EVAL"):
             codes.append("INVALID_INPUT")
+
+        features = row.get("features")
 
         if not isinstance(features, dict):
             codes.append("INVALID_INPUT")
             continue
 
-        for feature_name, feature_data in features.items():
+        for feature_name, feature in features.items():
 
             if not isinstance(feature_name, str):
                 codes.append("INVALID_INPUT")
                 continue
 
-            if not isinstance(feature_data, dict):
+            if not isinstance(feature, dict):
                 codes.append("INVALID_INPUT")
                 continue
 
-            if "availableAt" not in feature_data:
+            # Both fields belong to the feature object.
+            if "value" not in feature:
                 codes.append("INVALID_INPUT")
-                continue
 
-            if parse_timestamp(feature_data["availableAt"]) is None:
+            if "availableAt" not in feature:
                 codes.append("INVALID_INPUT")
+            else:
+                if parse_timestamp(
+                    feature.get("availableAt")
+                ) is None:
+                    codes.append("INVALID_INPUT")
+
+    # --------------------------------------------------------
+    # Trial IDs unique within the array.
+    # --------------------------------------------------------
+
+    seen_trial_ids = set()
 
     for trial in trials:
+
         if not isinstance(trial, dict):
             codes.append("INVALID_INPUT")
             continue
 
         trial_id = trial.get("trialId")
-        status = trial.get("status")
-        metric = trial.get("evalMetric")
 
         if not is_safe_int(trial_id):
             codes.append("INVALID_INPUT")
+        else:
+            if trial_id in seen_trial_ids:
+                codes.append("INVALID_INPUT")
+            seen_trial_ids.add(trial_id)
+
+        status = trial.get("status")
 
         if status not in ("SUCCEEDED", "FAILED"):
             codes.append("INVALID_INPUT")
 
-        if not is_finite_number(metric):
-            codes.append("INVALID_INPUT")
+        # evalMetric is only relevant for SUCCEEDED trials.
+        if status == "SUCCEEDED":
+            metric = trial.get("evalMetric")
+
+            if not is_finite_number(metric):
+                codes.append("INVALID_INPUT")
 
     if codes:
         return None, sorted_codes(codes)
@@ -269,12 +285,13 @@ def validate_selection_request(data):
     }, []
 
 
-# -------------------------------------------------------------------
-# Selection logic
-# -------------------------------------------------------------------
+# ============================================================
+# Selection
+# ============================================================
 
 def perform_selection(data):
-    parsed, codes = validate_selection_request(data)
+
+    parsed, codes = validate_selection(data)
 
     run_id = data.get("runId") if isinstance(data, dict) else None
 
@@ -292,91 +309,105 @@ def perform_selection(data):
     rows = parsed["rows"]
     forbidden = set(parsed["forbiddenFeatures"])
 
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
     # Deduplicate by [entity, UTC(eventTime)]
     #
-    # Keep highest version.
-    # On equal version, keep UTF-8-smallest ID.
-    # ---------------------------------------------------------------
+    # Highest version wins.
+    # Equal version -> UTF-8-smallest ID wins.
+    # --------------------------------------------------------
 
-    groups = {}
+    retained_by_key = {}
 
     for row in rows:
+
         event_dt = parse_timestamp(row["eventTime"])
 
         key = (
             row["entity"],
-            event_dt.isoformat(),
+            event_dt,
         )
 
-        if key not in groups:
-            groups[key] = row
+        existing = retained_by_key.get(key)
+
+        if existing is None:
+            retained_by_key[key] = row
             continue
 
-        current = groups[key]
+        if row["version"] > existing["version"]:
+            retained_by_key[key] = row
 
-        if row["version"] > current["version"]:
-            groups[key] = row
+        elif row["version"] == existing["version"]:
 
-        elif row["version"] == current["version"]:
-            if row["id"].encode("utf-8") < current["id"].encode("utf-8"):
-                groups[key] = row
+            if (
+                row["id"].encode("utf-8")
+                < existing["id"].encode("utf-8")
+            ):
+                retained_by_key[key] = row
 
-    retained = list(groups.values())
+    retained = list(retained_by_key.values())
 
-    # ---------------------------------------------------------------
-    # Eligible features
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
+    # Shared feature names.
+    # --------------------------------------------------------
 
-    if not retained:
+    if len(retained) == 0:
+
         feature_names = []
 
     else:
-        common = set(retained[0]["features"].keys())
+
+        shared = set(retained[0]["features"].keys())
 
         for row in retained[1:]:
-            common &= set(row["features"].keys())
+            shared.intersection_update(
+                row["features"].keys()
+            )
 
         eligible = []
 
-        for feature_name in common:
+        for name in shared:
 
-            if feature_name in forbidden:
+            if name in forbidden:
                 continue
 
-            ok = True
+            feature_ok = True
 
             for row in retained:
-                feature_data = row["features"].get(feature_name)
 
-                if not isinstance(feature_data, dict):
-                    ok = False
+                feature = row["features"].get(name)
+
+                if not isinstance(feature, dict):
+                    feature_ok = False
                     break
 
                 available_at = parse_timestamp(
-                    feature_data.get("availableAt")
+                    feature.get("availableAt")
                 )
 
                 prediction_time = parse_timestamp(
                     row["predictionTime"]
                 )
 
-                if available_at is None or prediction_time is None:
-                    ok = False
+                if (
+                    available_at is None
+                    or prediction_time is None
+                ):
+                    feature_ok = False
                     break
 
+                # Point-in-time rule.
                 if available_at > prediction_time:
-                    ok = False
+                    feature_ok = False
                     break
 
-            if ok:
-                eligible.append(feature_name)
+            if feature_ok:
+                eligible.append(name)
 
         feature_names = utf8_sort(eligible)
 
-    # ---------------------------------------------------------------
-    # TRAIN / EVAL IDs
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
+    # Split IDs.
+    # --------------------------------------------------------
 
     train_ids = utf8_sort(
         [
@@ -394,9 +425,9 @@ def perform_selection(data):
         ]
     )
 
-    # ---------------------------------------------------------------
-    # Successful finite trials
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
+    # Trial selection.
+    # --------------------------------------------------------
 
     successful = [
         trial
@@ -408,28 +439,30 @@ def perform_selection(data):
     ]
 
     if not successful:
-        reason_codes = ["NO_SUCCESSFUL_TRIAL"]
+
+        digest = dataset_digest(
+            train_ids,
+            eval_ids,
+            feature_names,
+        )
 
         return {
-            "runId": run_id,
+            "runId": parsed["runId"],
             "selectedTrialId": None,
             "trainRowIds": train_ids,
             "evalRowIds": eval_ids,
             "featureNames": feature_names,
-            "datasetDigest": dataset_digest(
-                train_ids,
-                eval_ids,
-                feature_names,
-            ),
-            "reasonCodes": reason_codes,
+            "datasetDigest": digest,
+            "reasonCodes": ["NO_SUCCESSFUL_TRIAL"],
         }
 
-    # Highest metric, smallest integer trial ID on exact tie.
+    # Highest metric.
+    # Exact tie -> smallest trialId.
     selected = min(
         successful,
-        key=lambda t: (
-            -float(t["evalMetric"]),
-            t["trialId"],
+        key=lambda trial: (
+            -float(trial["evalMetric"]),
+            trial["trialId"],
         ),
     )
 
@@ -440,7 +473,7 @@ def perform_selection(data):
     )
 
     return {
-        "runId": run_id,
+        "runId": parsed["runId"],
         "selectedTrialId": selected["trialId"],
         "trainRowIds": train_ids,
         "evalRowIds": eval_ids,
@@ -450,12 +483,11 @@ def perform_selection(data):
     }
 
 
-# -------------------------------------------------------------------
+# ============================================================
 # Evaluation validation
-# -------------------------------------------------------------------
+# ============================================================
 
-def validate_evaluation_request(data):
-    codes = []
+def validate_evaluation(data):
 
     if not isinstance(data, dict):
         return None, ["INVALID_INPUT"]
@@ -463,20 +495,20 @@ def validate_evaluation_request(data):
     if data.get("phase") != "evaluate":
         return None, ["INVALID_INPUT"]
 
+    codes = []
+
     run_id = data.get("runId")
 
     if (
         not isinstance(run_id, str)
-        or not run_id
+        or len(run_id) == 0
         or len(run_id) > 128
     ):
         codes.append("INVALID_INPUT")
 
     selected_trial_id = data.get("selectedTrialId")
 
-    if (
-        not is_safe_int(selected_trial_id)
-    ):
+    if not is_safe_int(selected_trial_id):
         codes.append("INVALID_INPUT")
 
     digest = data.get("datasetDigest")
@@ -505,7 +537,7 @@ def validate_evaluation_request(data):
     else:
         for name, floor in required_slices.items():
 
-            if not isinstance(name, str) or not name:
+            if not isinstance(name, str):
                 codes.append("INVALID_INPUT")
 
             if (
@@ -539,8 +571,8 @@ def validate_evaluation_request(data):
         "datasetDigest": digest,
         "metricFloor": float(metric_floor),
         "requiredSlices": {
-            k: float(v)
-            for k, v in required_slices.items()
+            name: float(floor)
+            for name, floor in required_slices.items()
         },
         "rows": rows,
         "bytesProcessed": bytes_processed,
@@ -549,11 +581,6 @@ def validate_evaluation_request(data):
 
 
 def validate_test_rows(rows):
-    """
-    Returns:
-        valid: bool
-        parsed rows
-    """
 
     if not isinstance(rows, list):
         return False, []
@@ -572,7 +599,6 @@ def validate_test_rows(rows):
         prediction = row.get("prediction")
         slice_name = row.get("slice")
 
-        # Binary integer, not bool.
         if (
             not isinstance(label, int)
             or isinstance(label, bool)
@@ -587,7 +613,10 @@ def validate_test_rows(rows):
         ):
             return False, []
 
-        if not isinstance(slice_name, str) or not slice_name:
+        if (
+            not isinstance(slice_name, str)
+            or len(slice_name) == 0
+        ):
             return False, []
 
         parsed.append(
@@ -601,19 +630,26 @@ def validate_test_rows(rows):
     return True, parsed
 
 
-# -------------------------------------------------------------------
-# Evaluation logic
-# -------------------------------------------------------------------
+# ============================================================
+# Evaluation
+# ============================================================
 
 def perform_evaluation(data):
-    parsed, input_codes = validate_evaluation_request(data)
 
-    run_id = data.get("runId") if isinstance(data, dict) else None
+    parsed, input_codes = validate_evaluation(data)
+
+    run_id = (
+        data.get("runId")
+        if isinstance(data, dict)
+        else None
+    )
+
     selected_trial_id = (
         data.get("selectedTrialId")
         if isinstance(data, dict)
         else None
     )
+
     digest = (
         data.get("datasetDigest")
         if isinstance(data, dict)
@@ -623,11 +659,9 @@ def perform_evaluation(data):
     bytes_processed = (
         data.get("bytesProcessed")
         if isinstance(data, dict)
+        and isinstance(data.get("bytesProcessed"), int)
         else 0
     )
-
-    if not isinstance(bytes_processed, int):
-        bytes_processed = 0
 
     result = {
         "runId": run_id,
@@ -641,38 +675,45 @@ def perform_evaluation(data):
     }
 
     if input_codes:
-        result["reasonCodes"] = sorted_codes(input_codes)
+        result["reasonCodes"] = input_codes
         return result
 
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
     # Lineage
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
 
     stored = RUNS.get(run_id)
 
     if (
         stored is None
         or stored["response"]["selectedTrialId"] is None
-        or stored["response"]["selectedTrialId"] != parsed["selectedTrialId"]
-        or stored["response"]["datasetDigest"] != parsed["datasetDigest"]
+        or stored["response"]["selectedTrialId"]
+        != parsed["selectedTrialId"]
+        or stored["response"]["datasetDigest"]
+        != parsed["datasetDigest"]
     ):
         result["reasonCodes"].append("INVALID_LINEAGE")
 
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
     # Byte gate
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
 
     if parsed["bytesProcessed"] > parsed["maxBytes"]:
         result["reasonCodes"].append("BYTE_LIMIT")
 
-    # ---------------------------------------------------------------
-    # Test rows
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
+    # Empty or invalid test rows
+    # --------------------------------------------------------
 
-    valid_rows, parsed_rows = validate_test_rows(parsed["rows"])
+    valid_rows, test_rows = validate_test_rows(
+        parsed["rows"]
+    )
 
     if not valid_rows:
-        result["reasonCodes"].append("INVALID_TEST_ROW")
+
+        result["reasonCodes"].append(
+            "INVALID_TEST_ROW"
+        )
 
         result["reasonCodes"] = sorted_codes(
             result["reasonCodes"]
@@ -683,86 +724,100 @@ def perform_evaluation(data):
 
         return result
 
-    # ---------------------------------------------------------------
-    # Aggregate accuracy
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
+    # Aggregate metric
+    # --------------------------------------------------------
 
-    total = len(parsed_rows)
+    total = len(test_rows)
+
     correct = sum(
         1
-        for row in parsed_rows
+        for row in test_rows
         if row["label"] == row["prediction"]
     )
 
-    aggregate = round(correct / total, 12)
+    metric = round(correct / total, 12)
 
-    result["testMetric"] = aggregate
+    result["testMetric"] = metric
 
-    if aggregate < parsed["metricFloor"]:
-        result["reasonCodes"].append("AGGREGATE_FLOOR")
+    if metric < parsed["metricFloor"]:
+        result["reasonCodes"].append(
+            "AGGREGATE_FLOOR"
+        )
 
-    # ---------------------------------------------------------------
-    # Required slices
-    # ---------------------------------------------------------------
+    # --------------------------------------------------------
+    # Slice metrics
+    # --------------------------------------------------------
 
-    slice_rows = {}
+    grouped = {}
 
-    for row in parsed_rows:
-        slice_rows.setdefault(row["slice"], []).append(row)
+    for row in test_rows:
+        grouped.setdefault(
+            row["slice"],
+            [],
+        ).append(row)
 
     slice_pass = True
 
     for slice_name in sorted(
-        parsed["requiredSlices"].keys(),
+        parsed["requiredSlices"],
         key=lambda x: x.encode("utf-8"),
     ):
+
         floor = parsed["requiredSlices"][slice_name]
 
-        if slice_name not in slice_rows:
+        if slice_name not in grouped:
+
             result["reasonCodes"].append(
                 f"MISSING_SLICE:{slice_name}"
             )
+
             slice_pass = False
             continue
 
-        rows_for_slice = slice_rows[slice_name]
+        slice_data = grouped[slice_name]
 
         slice_correct = sum(
             1
-            for row in rows_for_slice
+            for row in slice_data
             if row["label"] == row["prediction"]
         )
 
-        accuracy = round(
-            slice_correct / len(rows_for_slice),
+        slice_metric = round(
+            slice_correct / len(slice_data),
             12,
         )
 
-        if accuracy < floor:
+        if slice_metric < floor:
+
             result["reasonCodes"].append(
                 f"SLICE_FLOOR:{slice_name}"
             )
+
             slice_pass = False
 
-    # criticalSlicePass only summarizes the required-slice gate.
+    # --------------------------------------------------------
+    # criticalSlicePass
+    # --------------------------------------------------------
+
     if (
-        "INVALID_LINEAGE" not in result["reasonCodes"]
-        and "INVALID_TEST_ROW" not in result["reasonCodes"]
+        "INVALID_LINEAGE"
+        not in result["reasonCodes"]
+        and "INVALID_TEST_ROW"
+        not in result["reasonCodes"]
         and slice_pass
     ):
         result["criticalSlicePass"] = True
-    else:
-        result["criticalSlicePass"] = False
+
+    # --------------------------------------------------------
+    # Final decision
+    # --------------------------------------------------------
 
     result["reasonCodes"] = sorted_codes(
         result["reasonCodes"]
     )
 
-    # ---------------------------------------------------------------
-    # Final admission decision
-    # ---------------------------------------------------------------
-
-    if not result["reasonCodes"]:
+    if len(result["reasonCodes"]) == 0:
         result["decision"] = "admit"
     else:
         result["decision"] = "reject"
@@ -770,17 +825,22 @@ def perform_evaluation(data):
     return result
 
 
-# -------------------------------------------------------------------
-# POST /bqml
-# -------------------------------------------------------------------
+# ============================================================
+# Endpoint
+# ============================================================
 
 @app.post("/bqml")
 async def bqml(request: Request):
 
-    # Content-Type must be application/json.
-    content_type = request.headers.get("content-type", "")
+    content_type = request.headers.get(
+        "content-type",
+        "",
+    )
 
-    if not content_type.lower().split(";")[0].strip() == "application/json":
+    if (
+        content_type.lower().split(";")[0].strip()
+        != "application/json"
+    ):
         return JSONResponse(
             status_code=400,
             content={"error": "INVALID_INPUT"},
@@ -794,71 +854,77 @@ async def bqml(request: Request):
             content={"error": "INVALID_INPUT"},
         )
 
-    # Unknown or missing phase must be HTTP 400 with exactly this body.
     if (
         not isinstance(data, dict)
-        or data.get("phase") not in ("select", "evaluate")
+        or data.get("phase")
+        not in ("select", "evaluate")
     ):
         return JSONResponse(
             status_code=400,
             content={"error": "INVALID_INPUT"},
         )
 
-    phase = data["phase"]
-
-    # ===============================================================
+    # --------------------------------------------------------
     # SELECT
-    # ===============================================================
+    # --------------------------------------------------------
 
-    if phase == "select":
+    if data["phase"] == "select":
 
         run_id = data.get("runId")
 
-        # A malformed runId cannot safely participate in stateful
-        # storage. Return normal selection response instead.
-        if not isinstance(run_id, str) or not run_id:
-            response = perform_selection(data)
-            return JSONResponse(
-                status_code=200,
-                content=response,
-            )
+        # Valid run IDs are stateful.
+        if (
+            isinstance(run_id, str)
+            and len(run_id) > 0
+            and len(run_id) <= 128
+        ):
 
-        fingerprint = json_fingerprint(data)
+            request_fingerprint = fingerprint(data)
 
-        with LOCK:
+            with LOCK:
 
-            existing = RUNS.get(run_id)
+                existing = RUNS.get(run_id)
 
-            if existing is not None:
+                if existing is not None:
 
-                if existing["fingerprint"] == fingerprint:
+                    if (
+                        existing["fingerprint"]
+                        == request_fingerprint
+                    ):
+                        return JSONResponse(
+                            status_code=200,
+                            content=existing["response"],
+                        )
+
                     return JSONResponse(
-                        status_code=200,
-                        content=existing["response"],
+                        status_code=409,
+                        content={
+                            "error": "RUN_ID_CONFLICT"
+                        },
                     )
 
+                response = perform_selection(data)
+
+                RUNS[run_id] = {
+                    "fingerprint": request_fingerprint,
+                    "response": response,
+                }
+
                 return JSONResponse(
-                    status_code=409,
-                    content={"error": "RUN_ID_CONFLICT"},
+                    status_code=200,
+                    content=response,
                 )
 
-            response = perform_selection(data)
+        response = perform_selection(data)
 
-            # Persist complete selection response and original
-            # selection fingerprint.
-            RUNS[run_id] = {
-                "fingerprint": fingerprint,
-                "response": response,
-            }
+        return JSONResponse(
+            status_code=200,
+            content=response,
+        )
 
-            return JSONResponse(
-                status_code=200,
-                content=response,
-            )
-
-    # ===============================================================
+    # --------------------------------------------------------
     # EVALUATE
-    # ===============================================================
+    # --------------------------------------------------------
 
     response = perform_evaluation(data)
 
@@ -867,10 +933,6 @@ async def bqml(request: Request):
         content=response,
     )
 
-
-# -------------------------------------------------------------------
-# Health check
-# -------------------------------------------------------------------
 
 @app.get("/")
 def root():
