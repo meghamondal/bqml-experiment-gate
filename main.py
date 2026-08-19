@@ -355,6 +355,7 @@ def _select(data):
                     and bool(entity)
                     and event is not None
                     and prediction is not None
+                    and event <= prediction
                     and _safe_int(version)
                     and split in ("TRAIN", "EVAL")
                     and isinstance(feature_map, dict)
