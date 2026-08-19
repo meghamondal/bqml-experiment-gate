@@ -439,7 +439,7 @@ def _select(data):
     if not eligible_trials:
         codes.append("NO_SUCCESSFUL_TRIAL")
 
-    if not valid or trial_limit_exceeded:
+    if not valid or trial_limit_exceeded or not eligible_trials:
         return _selection_response(run_id, codes=codes)
 
     retained = {}
