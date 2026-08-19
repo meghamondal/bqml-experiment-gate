@@ -1362,4 +1362,4 @@ async def verify_bundle(request:Request):
         if any(card.get(k)!=x for k,x in expected.items()):v.append("MODEL_CARD_MISMATCH")
     v=_code_list(v)
     response={"decision":"admit" if not v else "reject","violations":v,"inventoryDigest":inventory_digest}
-    return JSONResponse(response)
+    return JSONResponse
