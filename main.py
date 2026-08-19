@@ -11,6 +11,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 app = FastAPI()
+
+@app.get("/")
+async def health_check():
+    return {"status": "ok"}
 _DEBUG_LOGS = deque(maxlen=500)
 _DEBUG_SEQUENCE = 0
 
@@ -18,7 +22,7 @@ _DEBUG_SEQUENCE = 0
 @app.middleware("http")
 async def capture_debug_log(request: Request, call_next):
     global _DEBUG_SEQUENCE
-    if request.url.path in ("/ga8/debug-logs", "/ga8/debug-logs/clear"):
+    if request.url.path in ("/debug-logs", "/debug-logs/clear"):
         return await call_next(request)
     body = await request.body()
     sent = False
@@ -33,7 +37,7 @@ async def capture_debug_log(request: Request, call_next):
     request._receive = receive
     response = await call_next(request)
     response_body = b"".join([chunk async for chunk in response.body_iterator])
-    if request.url.path.startswith("/ga8/"):
+    if request.url.path in ("/build-corpus", "/bqml", "/promote", "/adapt", "/quantize", "/pipeline", "/verify-bundle"):
         _DEBUG_SEQUENCE += 1
         try:
             request_data = json.loads(body)
@@ -48,12 +52,12 @@ async def capture_debug_log(request: Request, call_next):
     return Response(response_body, status_code=response.status_code, headers=dict(response.headers))
 
 
-@app.get("/ga8/debug-logs")
+@app.get("/debug-logs")
 async def debug_logs():
     return {"logs": list(_DEBUG_LOGS)}
 
 
-@app.post("/ga8/debug-logs/clear")
+@app.post("/debug-logs/clear")
 async def clear_debug_logs():
     _DEBUG_LOGS.clear()
     return {"cleared": True}
@@ -149,7 +153,7 @@ def _empty_result():
     return {"splits": {"train": [], "validation": [], "test": []}, "rejectedObjects": [], "rejectedRows": [], "digests": {}, "lineage": []}
 
 
-@app.post("/ga8/build-corpus")
+@app.post("/build-corpus")
 async def build_corpus(request: Request):
     try:
         payload = _json((await request.body()).decode("utf-8"))
@@ -836,7 +840,7 @@ def _version_gates(item, policy, as_of, policy_ok):
     return _code_list(codes)
 
 
-@app.post("/ga8/promote")
+@app.post("/promote")
 async def promote(request: Request):
     global _CHAMPION_ALIAS
     try:
@@ -1025,7 +1029,7 @@ def _adapt_repair(data):
             "resumePass": resume_ok, "reasonCodes": _code_list(codes)}
 
 
-@app.post("/ga8/adapt")
+@app.post("/adapt")
 async def adapt(request: Request):
     try: data = await request.json()
     except Exception: return JSONResponse({"error":"INVALID_INPUT"}, status_code=400)
@@ -1144,7 +1148,7 @@ def _quant_select(data):
     return {"freezeId":freeze_id,"selected":winner["name"] if winner else None,"results":results,"packageManifest":manifest}
 
 
-@app.post("/ga8/quantize")
+@app.post("/quantize")
 async def quantize(request: Request):
     try:data=await request.json()
     except Exception:return JSONResponse({"error":"INVALID_INPUT"},status_code=400)
@@ -1259,7 +1263,7 @@ def _pipeline_apply(state, events):
     return _pipeline_view(state,accepted,ignored),None
 
 
-@app.post("/ga8/pipeline")
+@app.post("/pipeline")
 async def pipeline(request:Request):
     try:data=await request.json()
     except Exception:return JSONResponse({"error":"INVALID_REQUEST"},status_code=409)
@@ -1290,7 +1294,7 @@ def _load_json_file(files,name,violations):
     except Exception:violations.append("INVALID_JSON:"+name);return None
 
 
-@app.post("/ga8/verify-bundle")
+@app.post("/verify-bundle")
 async def verify_bundle(request:Request):
     try:data=await request.json()
     except Exception:return JSONResponse({"error":"INVALID_INPUT"},status_code=400)
