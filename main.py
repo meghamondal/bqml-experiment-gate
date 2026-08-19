@@ -208,6 +208,8 @@ def validate_selection(data):
 
         if prediction_dt is None:
             codes.append("INVALID_INPUT")
+        elif event_dt is not None and event_dt > prediction_dt:
+            codes.append("INVALID_INPUT")
 
         version = row.get("version")
 
